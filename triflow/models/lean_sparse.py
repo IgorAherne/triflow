@@ -1,6 +1,6 @@
-# Added by Spellcast3D (2026-11-03) to this fork of TriFlow, under its licence (the Automotive Development Public
-# Non-Commercial License v1.0, see LICENSE): memory-lean inference forms of Direct3D-S2's sparse VAE layers; see
-# CHANGES.md.
+# Added by Spellcast3D (2026-11-03) to this fork of TriFlow, derived from TriFlow (Copyright (c) 2026 Haoxuan Li),
+# under its licence (the Automotive Development Public Non-Commercial License v1.0, see LICENSE): memory-lean
+# inference forms of Direct3D-S2's sparse VAE layers as TriFlow uses them; see CHANGES.md.
 
 """Memory-lean forms of Direct3D-S2's sparse VAE layers, for inference.
 

@@ -1,8 +1,11 @@
 # Changes to TriFlow in this fork (ADPNCL 1.0, section 3.4)
 
 This fork (github.com/IgorAherne/triflow-spellcast3d) of TriFlow (github.com/lihcxr/TriFlow, commit 873a2cd) carries
-the changes below, made for Spellcast3D. Each changed file says so near its top ("Changed by Spellcast3D (date): ...");
-this file documents the differences and their dates, as the licence asks, and is what is sent to the licensor.
+the changes below, made for Spellcast3D. Every modification here is derived from TriFlow, the Covered Software
+provided by its Contributor, Haoxuan Li (Copyright (c) 2026 Haoxuan Li), under the Automotive Development Public
+Non-Commercial License v1.0 (LICENSE). Each changed file says so near its top ("Changed by Spellcast3D (date): ...")
+and keeps its original notice; this file documents the differences and the date of each, as section 3.4 (a) asks,
+and is what is provided to the Contributor under section 3.4 (b).
 
 ## 2026-11-03 - triflow/utils/mesh_reconstruction.py: small holes closed (Spellcast3D)
 
