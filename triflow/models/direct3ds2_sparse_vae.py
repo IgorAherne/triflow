@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-03): inference in less GPU memory, same results (the finest decoder level in slabs,
+# subdivision by parent lookup, lean encoder layers from lean_sparse.py); see CHANGES.md.
 #
 # Adapted from third_party/Direct3D-S2 (DreamTechAI/Direct3D-S2, MIT):
 # SparseNVVEncoder / SparseNVVDecoder / Direct3ds2SparseVAE subclass
@@ -12,6 +14,7 @@ from typing import List, Literal, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from direct3d_s2.models.autoencoders.decoder import (
     SparseSDFDecoder,
     SparseSubdivideBlock3d,
@@ -22,7 +25,11 @@ from direct3d_s2.models.autoencoders.ss_vae import SparseSDFVAE
 from direct3d_s2.modules import sparse as sp
 from direct3d_s2.modules.sparse import SparseTensor
 
+from triflow.models.lean_sparse import LeanSparseDownBlock3d, lean_enabled, use_lean_layers
 from triflow.utils.sparse_voxel import find_coords_indices, fine_coords2coarse_coords
+
+# fine voxels per slab of the NVV decoder's finest level; a model with fewer decodes that level whole
+SLAB_VOXELS = 1 << 17
 
 
 class SparseReferencedSubdivide(nn.Module):
@@ -52,6 +59,26 @@ class SparseReferencedSubdivide(nn.Module):
         Returns:
             A SparseTensor at 2× the input's spatial scale.
         """
+        if (
+            reference_coords is not None
+            and reference_coords.shape[1] == input.coords.shape[1]
+            and lean_enabled()
+        ):
+            # the rows the expansion below keeps, without the expansion (2^D copies of every feature): each
+            # reference voxel takes its parent's features
+            parents = reference_coords.clone()
+            parents[:, 1:] //= 2
+            indices = find_coords_indices(parents, input.coords)
+            del parents
+            assert (
+                indices >= 0
+            ).all(), "Some upsampled coords not found in reference coords."
+            new_coords = reference_coords.to(input.coords.dtype, copy=True)
+            out = SparseTensor(input.feats[indices], new_coords, input.shape)
+            out._scale = input._scale * 2
+            out._spatial_cache = input._spatial_cache
+            return out
+
         DIM = input.coords.shape[-1] - 1
         # upsample scale=2^DIM
         n_cube = torch.ones([2] * DIM, device=input.device, dtype=torch.int)
@@ -248,6 +275,8 @@ class SparseNVVDecoder(SparseSDFDecoder):
         self.initialize_weights()
         if use_fp16:
             self.convert_to_fp16()
+        # inference decodes the finest level in slabs of about this many voxels (see _finest_level_in_slabs)
+        self.slab_voxels = SLAB_VOXELS
 
     def initialize_weights(self) -> None:
         """Zero-init the final output layer so training starts from the identity."""
@@ -296,8 +325,22 @@ class SparseNVVDecoder(SparseSDFDecoder):
                 reference_coords.append(current_level_coords)
 
         if self.chunk_size <= 1:
-            for block in self.upsample:
+            in_slabs = (
+                fine_coords is not None
+                and not return_feat
+                and fine_coords.shape[0] > self.slab_voxels
+                and lean_enabled()
+            )
+            last = len(self.upsample) - 1
+            for i, block in enumerate(self.upsample):
                 ref_coords = reference_coords.pop() if fine_coords is not None else None
+                if in_slabs:
+                    # each level's tensors have sizes of their own: hand the previous level's cached blocks back
+                    # to the card, or torch's cache holds both (no expandable segments on Windows)
+                    torch.cuda.empty_cache()
+                if in_slabs and i == last:
+                    h = block.act_layers(h)
+                    return self._finest_level_in_slabs(block, h, ref_coords, x.dtype)
                 h = block(h, reference_coords=ref_coords)
             h = h.type(x.dtype)
 
@@ -309,6 +352,73 @@ class SparseNVVDecoder(SparseSDFDecoder):
             return h
         else:
             raise NotImplementedError("Chunked nvv decoding not implemented yet.")
+
+    def _finest_level_in_slabs(self, block, parents, fine_coords, dtype):
+        """The last upsample block's subdivision and output convolution, then ``out_layer`` and ``out_active``,
+        one slab of the fine grid (a range of x) at a time: the same values as on the whole grid in a fraction of
+        its memory (the finest level is the decoder's largest by far: millions of voxels with float32 features).
+
+        Each slab is convolved together with the one-voxel rim its 3x3x3 convolution reads beyond it, and only the
+        slab's own rows are kept, so every kept voxel's convolution sees the same neighbours as on the whole grid.
+        The kept rows go, in the precision ``out_layer`` computes in, into one tensor in ``fine_coords``' order,
+        and ``out_layer`` runs once on it, as on the whole grid (cuBLAS may pick another kernel for fewer rows).
+
+        With torchsparse's implicit-GEMM dataflow a row's sums run in the same order whatever the other rows. Its
+        gather-scatter dataflow (GPUs below sm_75) multiplies each kernel offset's rows with cuBLAS, whose kernel
+        can depend on their number: there a slab may change the last bit of a few values (none at SLAB_VOXELS on
+        an RTX 3060 made to use it; 11 of 6.6 million values, by 4e-6, at half of it).
+
+        Args:
+            block: The last :class:`SparseReferencedSubdivideBlock3d`.
+            parents: ``block.act_layers`` applied to the level above.
+            fine_coords: The fine coordinates the output follows.
+            dtype: The decoder input's dtype (the whole-grid path casts to it before ``out_layer``).
+        """
+        coords = fine_coords.to(parents.coords.dtype, copy=True)
+        parent_of = coords.clone()
+        parent_of[:, 1:] //= 2
+        parent_of = find_coords_indices(parent_of, parents.coords)
+        assert (
+            parent_of >= 0
+        ).all(), "Some upsampled coords not found in reference coords."
+
+        # under autocast, out_layer (a Linear) casts its input once more
+        linear_dtype = dtype
+        if torch.is_autocast_enabled("cuda") and dtype.is_floating_point and dtype != torch.float64:
+            linear_dtype = torch.get_autocast_dtype("cuda")
+        h = torch.empty(
+            (coords.shape[0], block.out_channels), dtype=linear_dtype, device=coords.device
+        )
+        xs = coords[:, 1]
+        for x0, x1 in self._slabs(xs):
+            own = ((xs >= x0) & (xs < x1)).nonzero().squeeze(1)
+            rim = ((xs == x0 - 1) | (xs == x1)).nonzero().squeeze(1)
+            rows = torch.cat([own, rim])
+            slab = SparseTensor(parents.feats[parent_of[rows]], coords[rows])
+            del rows, rim
+            slab = block.out_layers(slab)
+            h[own] = slab.feats[: own.shape[0]].type(dtype).to(linear_dtype)
+            del slab, own
+        del parents, parent_of
+        h = self.out_layer(SparseTensor(h, coords))
+        return self.out_active(h)
+
+    def _slabs(self, xs):
+        """``[x0, x1)`` ranges covering every x in ``xs``, each holding about ``slab_voxels`` voxels (one x
+        plane at least)."""
+        slabs, start, total = [], None, 0
+        for x, count in enumerate(torch.bincount(xs.long()).tolist()):
+            if start is None:
+                if count == 0:
+                    continue
+                start = x
+            total += count
+            if total >= self.slab_voxels:
+                slabs.append((start, x + 1))
+                start, total = None, 0
+        if start is not None:
+            slabs.append((start, x + 1))
+        return slabs
 
 
 class SparseNVVEncoder(SparseSDFEncoder):
@@ -392,6 +502,31 @@ class SparseNVVEncoder(SparseSDFEncoder):
         self.initialize_weights()
         if use_fp16:
             self.convert_to_fp16()
+
+    def forward(self, x: sp.SparseTensor, factor: float = None):
+        """SparseSDFEncoder.forward, with each lean down block (see lean_sparse.py) run in its two halves, so that
+        the finer level (the input's millions of voxels at the first block) is let go before the coarser level's
+        convolutions run. On a large input torch's cache is handed back to the card before the first level and
+        after each pooling: each level's tensors have sizes of their own, and without expandable segments (Windows)
+        the cache would otherwise keep the finer level's blocks beside the coarser level's."""
+        release = lean_enabled() and x.coords.shape[0] > SLAB_VOXELS
+        if release:
+            torch.cuda.empty_cache()
+        x = self.input_layer1(x)
+        for block in self.downsample:
+            if isinstance(block, LeanSparseDownBlock3d) and block.lean_applies(x):
+                h, x = block.pool_level(x)
+                if release:
+                    torch.cuda.empty_cache()
+                x = block.out_level(h, x)
+                del h
+            else:
+                x = block(x)
+        h = super(SparseSDFEncoder, self).forward(x, factor)
+        h = h.type(x.dtype)
+        h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
+        h = self.out_layer(h)
+        return h
 
 
 class Direct3ds2SparseVAE(SparseSDFVAE):
@@ -539,6 +674,9 @@ class Direct3ds2SparseVAE(SparseSDFVAE):
                 raise ValueError(f"Unsupported out_active: {out_active}")
 
         self.encoder.initialize_weights()
+
+        use_lean_layers(self.encoder.downsample)
+        use_lean_layers(self.decoder.upsample)
 
     def forward(self, batch, sample_posterior: bool = True):
         """Encode, sample from the posterior, and decode.

@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-03): the input's statistics are computed only when a run needs them, and the
+# card's memory is handed back between the GPU phases and before the CPU ones; see CHANGES.md.
 
 import time
 from pathlib import Path
@@ -130,7 +132,9 @@ def run_inference(
             augment_strength=1.0,
             augment_density=False,
             cast=False,
-            get_metadata=True,
+            # the chamfer and sampling statistics serve only the defaults taken from the input (100,000 signed
+            # distances and more: seconds, and memory, on a large mesh)
+            get_metadata=face_count is None or quad_ratio is None,
         )
 
         if face_count is not None:
@@ -165,6 +169,10 @@ def run_inference(
         noise = clean_images.replace(torch.randn_like(clean_images.feats))
         sampler = FlowEulerSampler(1e-5)
         c = get_cond(batch)
+        # the encoders' working memory, back to the card before the sampling (torch's cache would otherwise keep
+        # holding the encoders' peak beside the sampler's and the decoder's: on a 12 GB card the sum spilled into
+        # shared system memory and slowed the decode tenfold)
+        torch.cuda.empty_cache()
 
         mesh_gt = batch["mesh"]["augmented"][0]
         remeshed_mesh, _ = robust_remesh(
@@ -196,11 +204,16 @@ def run_inference(
                     verbose=True,
                 )
         recon = res.samples
+        del res
+        torch.cuda.empty_cache()
         recon = post_process_recon(data, recon)
 
         coords = recon["occ_fine"][:, 1:].cpu().numpy()
         nvv = recon["nvv_fine"].cpu().numpy()
         resolution = int(recon["res_fine"])
+        # nothing on the card is needed from here on: the mesh is made on the CPU
+        del recon, clean_images, noise, c, data, batch
+        torch.cuda.empty_cache()
 
         mesh_qem = topology_flow2mesh_QEM(
             remeshed_mesh,

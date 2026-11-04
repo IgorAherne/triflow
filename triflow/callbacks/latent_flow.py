@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-03): GetCondition builds the fine coordinates of the SDF's narrow band only (not of
+# every child first); see CHANGES.md.
 
 import torch
 
@@ -52,15 +54,14 @@ class GetCondition:
         """
         ratio = data["res_fine"] // data["res_coarse"]
         coords, feats = data["occ_coarse"], data["sdf_coarse2fine"]
-        feats = feats.clone()
 
-        coords_fine = get_coords_coarse2fine(coords, ratio)
-        feats_fine = feats.reshape(-1, 1)
-        feats_fine *= self.sdf_scale
-
-        mask = feats_fine[:, 0].abs() <= 1.0
-        feats_fine = feats_fine[mask]
-        coords_fine = coords_fine[mask]
+        feats_fine = feats.reshape(-1, 1) * self.sdf_scale
+        # the narrow band's rows; only their coordinates are built (the band is a fraction of all the children),
+        # as int32, the type the encoder converts them to
+        band = (feats_fine[:, 0].abs() <= 1.0).nonzero().squeeze(1)
+        feats_fine = feats_fine[band]
+        coords_fine = get_coords_coarse2fine(coords, ratio, rows=band).int()
+        del band
 
         model_input = {
             "feats": feats_fine,

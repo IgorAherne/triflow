@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-03): get_coords_coarse2fine can build only some of the children (rows=); see
+# CHANGES.md.
 
 from typing import Tuple
 
@@ -255,7 +257,7 @@ def coarse_to_fine(
     return f_fine_retrieved, c_fine_retrieved
 
 
-def get_coords_coarse2fine(coords_coarse, ratio):
+def get_coords_coarse2fine(coords_coarse, ratio, rows=None):
     """Expand each coarse coordinate into all of its ``r^3`` fine-grid children.
 
     Args:
@@ -263,10 +265,14 @@ def get_coords_coarse2fine(coords_coarse, ratio):
             ``(N, 4)``, column 0 is treated as the batch index and is copied
             to every child.
         ratio: Integer ``R_fine / R_coarse``.
+        rows: Optional 1-D indices into the full ``N * r^3`` list of
+            children: only those rows are built (the same values, in the
+            order of ``rows``), without the whole list.
 
     Returns:
         Same container type as the input (tensor or array), shape
-        ``(N * r^3, 3)`` or ``(N * r^3, 4)``.
+        ``(N * r^3, 3)`` or ``(N * r^3, 4)`` (``(len(rows), ...)`` with
+        ``rows``).
     """
     was_numpy = False
     if isinstance(coords_coarse, np.ndarray):
@@ -299,6 +305,18 @@ def get_coords_coarse2fine(coords_coarse, ratio):
 
     r = int(ratio)
     r3 = r**3
+    if rows is not None:
+        # child k of a coarse voxel sits at offset (k // r^2, k // r % r, k % r): the meshgrid order below
+        rows = torch.as_tensor(rows, device=device).long()
+        parent, child = rows // r3, rows % r3
+        deltas = torch.stack([child // (r * r), (child // r) % r, child % r], dim=1)
+        fine = coords_xyz[parent] * r + deltas
+        if was_batched:
+            fine = torch.cat([batch_col[parent].unsqueeze(1), fine], dim=1)
+        if was_numpy:
+            return fine.cpu().numpy()
+        return fine
+
     a = torch.arange(r, device=device, dtype=torch.long)
     dx, dy, dz = torch.meshgrid(a, a, a, indexing="ij")
     deltas = torch.stack(

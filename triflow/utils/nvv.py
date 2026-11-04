@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-04): the priority watershed runs compiled (same order, same results), the bilateral
+# filter's lookup grid is built in slabs, the numba kernels are cached; see CHANGES.md.
 
 """NVV (voxelized nearest-vertex vectors) utilities.
 
@@ -9,12 +11,9 @@ conversions, numba-accelerated bilateral filters, and the priority-watershed
 clustering used by ``topology_flow2mesh_QEM``.
 """
 
-import heapq
-
 import numpy as np
 import torch
 from numba import njit, prange
-from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 
 # ---------------------------------------------------------------------------
@@ -115,7 +114,7 @@ def vector2nid(coords=None, feats=None, resolution=None):
 # ---------------------------------------------------------------------------
 
 
-@njit(parallel=True, fastmath=True)
+@njit(parallel=True, fastmath=True, cache=True)
 def _bilateral_geodesic_grid_kernel(
     coords_idx, lookup_grid, nvv, threshold, sigma_s, sigma_r
 ):
@@ -200,6 +199,9 @@ def _bilateral_geodesic_grid_kernel(
     return filtered_nvv
 
 
+_FILTER_GRID_BYTES = 1 << 26  # one slab's lookup grid
+
+
 def filter_nvv_geodesic_fast(coords, nvv, threshold=3, sigma_s=1.0, sigma_r=0.01):
     """Geodesic bilateral filter over an occupied voxel set.
 
@@ -226,14 +228,35 @@ def filter_nvv_geodesic_fast(coords, nvv, threshold=3, sigma_s=1.0, sigma_r=0.01
     min_b = coords_idx.min(axis=0) - threshold
     coords_idx -= min_b
     grid_shape = coords_idx.max(axis=0) + threshold + 1
-    lookup_grid = np.full(grid_shape, -1, dtype=np.int32)
-    lookup_grid[coords_idx[:, 0], coords_idx[:, 1], coords_idx[:, 2]] = np.arange(
-        len(coords_idx), dtype=np.int32
-    )
 
-    filtered_sorted = _bilateral_geodesic_grid_kernel(
-        coords_idx, lookup_grid, nvv_sorted, threshold, sigma_s, sigma_r
-    )
+    # The lookup grid of the whole bounding box took up to ~0.5 GB at 512^3.
+    # Slabs along x instead: each slab's voxels with the voxels within
+    # `threshold` of it (all a walk from them can reach) in a grid of their
+    # own. A voxel's walk and sums are then the same, in the same order.
+    filtered_sorted = np.zeros_like(nvv_sorted)
+    xs = coords_idx[:, 0]
+    plane = int(grid_shape[1]) * int(grid_shape[2]) * 4
+    width = max(1, _FILTER_GRID_BYTES // plane - 2 * threshold)
+    for x0 in range(threshold, int(grid_shape[0]) - threshold, width):
+        x1 = x0 + width
+        lo, a, b, hi = np.searchsorted(xs, [x0 - threshold, x0, x1, x1 + threshold])
+        if a == b:
+            continue
+        # the slab's voxels first: the kernel filters the first rows it is given
+        rows = np.concatenate([np.arange(a, b), np.arange(lo, a), np.arange(b, hi)])
+        local = coords_idx[rows]
+        local[:, 0] -= x0 - threshold
+        lookup_grid = np.full(
+            (x1 - x0 + 2 * threshold, grid_shape[1], grid_shape[2]), -1, dtype=np.int32
+        )
+        lookup_grid[local[:, 0], local[:, 1], local[:, 2]] = np.arange(
+            len(local), dtype=np.int32
+        )
+        filtered = _bilateral_geodesic_grid_kernel(
+            local[: b - a], lookup_grid, nvv_sorted[rows], threshold, sigma_s, sigma_r
+        )
+        filtered_sorted[a:b] = filtered[: b - a]
+        del lookup_grid, filtered, local
 
     unsort_idx = np.empty_like(sort_idx)
     unsort_idx[sort_idx] = np.arange(len(sort_idx))
@@ -243,6 +266,149 @@ def filter_nvv_geodesic_fast(coords, nvv, threshold=3, sigma_s=1.0, sigma_r=0.01
 # ---------------------------------------------------------------------------
 # NVV target point watershed algorithm
 # ---------------------------------------------------------------------------
+
+
+@njit(cache=True)
+def _vertex_neighbors(faces, num_verts):
+    """CSR adjacency ``(indptr, indices)`` of a triangle mesh's vertices over
+    its unique edges, each row sorted."""
+    count = np.zeros(num_verts + 1, np.int64)
+    for f in range(faces.shape[0]):
+        for k in range(3):
+            count[faces[f, k] + 1] += 2
+    for i in range(num_verts):
+        count[i + 1] += count[i]
+    fill = count[:-1].copy()
+    neighbors = np.empty(count[num_verts], np.int64)
+    for f in range(faces.shape[0]):
+        for k in range(3):
+            a = faces[f, k]
+            b = faces[f, (k + 1) % 3]
+            neighbors[fill[a]] = b
+            fill[a] += 1
+            neighbors[fill[b]] = a
+            fill[b] += 1
+    indptr = np.zeros(num_verts + 1, np.int64)
+    out = 0
+    for v in range(num_verts):
+        start, end = count[v], count[v + 1]
+        for i in range(start + 1, end):  # insertion sort: a row holds a dozen entries
+            x = neighbors[i]
+            j = i - 1
+            while j >= start and neighbors[j] > x:
+                neighbors[j + 1] = neighbors[j]
+                j -= 1
+            neighbors[j + 1] = x
+        for i in range(start, end):  # rows shrink in place, each read before it is overwritten
+            if i == start or neighbors[i] != neighbors[i - 1]:
+                neighbors[out] = neighbors[i]
+                out += 1
+        indptr[v + 1] = out
+    return indptr, neighbors[:out].copy()
+
+
+@njit(cache=True)
+def _heap_less(dist, vert, root, i, j):
+    """Python's tuple order on the heap entries ``(dist, vert, root)``."""
+    if dist[i] != dist[j]:
+        return dist[i] < dist[j]
+    if vert[i] != vert[j]:
+        return vert[i] < vert[j]
+    return root[i] < root[j]
+
+
+@njit(cache=True)
+def _heap_swap(dist, vert, root, i, j):
+    dist[i], dist[j] = dist[j], dist[i]
+    vert[i], vert[j] = vert[j], vert[i]
+    root[i], root[j] = root[j], root[i]
+
+
+@njit(cache=True)
+def _heap_push(dist, vert, root, size, d, v, r):
+    """Add ``(d, v, r)`` to a heap of ``size`` entries; returns the arrays
+    (new ones when they had to grow)."""
+    if size == dist.shape[0]:
+        dist = np.concatenate((dist, np.empty(size)))
+        vert = np.concatenate((vert, np.empty(size, np.int64)))
+        root = np.concatenate((root, np.empty(size, np.int64)))
+    dist[size], vert[size], root[size] = d, v, r
+    i = size
+    while i > 0:
+        parent = (i - 1) // 2
+        if not _heap_less(dist, vert, root, i, parent):
+            break
+        _heap_swap(dist, vert, root, i, parent)
+        i = parent
+    return dist, vert, root
+
+
+@njit(cache=True)
+def _heap_pop(dist, vert, root, size):
+    """Remove the smallest of ``size`` entries and return its ``(vert, root)``."""
+    v, r = vert[0], root[0]
+    last = size - 1
+    dist[0], vert[0], root[0] = dist[last], vert[last], root[last]
+    i = 0
+    while True:
+        child = 2 * i + 1
+        if child >= last:
+            break
+        if child + 1 < last and _heap_less(dist, vert, root, child + 1, child):
+            child += 1
+        if not _heap_less(dist, vert, root, child, i):
+            break
+        _heap_swap(dist, vert, root, i, child)
+        i = child
+    return v, r
+
+
+@njit(cache=True)
+def _priority_watershed(
+    indptr, indices, targets, root_pos, roots, seed_dist, seed_vert, seed_root, two
+):
+    """Grow every root's region over the mesh graph, nearest target first.
+
+    A binary heap of ``(dist, vert, root)`` taken in Python's tuple order, as
+    ``heapq`` took them: the regions depend on that order alone, so they come
+    out the same. ``two`` is 2.0 given at run time: ``x ** two`` calls the C
+    library's ``pow`` as numpy's scalar ``x ** 2`` does (now and then a bit
+    away from ``x * x``), where a constant exponent would be folded into
+    ``x * x``.
+
+    Returns each vertex's root (``-1`` where no root reaches).
+    """
+    num_verts = indptr.shape[0] - 1
+    owner = np.full(num_verts, -1, np.int64)
+    for r in roots:
+        owner[r] = r
+    capacity = max(16, 2 * seed_dist.shape[0])
+    dist = np.empty(capacity)
+    vert = np.empty(capacity, np.int64)
+    root = np.empty(capacity, np.int64)
+    size = 0
+    for k in range(seed_dist.shape[0]):
+        dist, vert, root = _heap_push(
+            dist, vert, root, size, seed_dist[k], seed_vert[k], seed_root[k]
+        )
+        size += 1
+    while size > 0:
+        u, r = _heap_pop(dist, vert, root, size)
+        size -= 1
+        if owner[u] != -1:
+            continue
+        owner[u] = r
+        px, py, pz = root_pos[r, 0], root_pos[r, 1], root_pos[r, 2]
+        for e in range(indptr[u], indptr[u + 1]):
+            v = indices[e]
+            if owner[v] == -1:
+                dx = targets[v, 0] - px
+                dy = targets[v, 1] - py
+                dz = targets[v, 2] - pz
+                d = np.sqrt(dx**two + dy**two + dz**two)
+                dist, vert, root = _heap_push(dist, vert, root, size, d, v, r)
+                size += 1
+    return owner
 
 
 def get_target_point_priority_watershed(
@@ -280,53 +446,53 @@ def get_target_point_priority_watershed(
     nvv_scaled = nvv if resolution is None else nvv * resolution
     voxel_target_pos = coords.astype(float) + 0.5 + nvv_scaled
 
-    mesh_vertices = mesh.vertices
+    mesh_vertices = np.asarray(mesh.vertices)
     num_verts = len(mesh_vertices)
+    # each query is answered on its own, so all cores give the same nearest points
     coords_tree = cKDTree(coords.astype(float) + 0.5)
-    _, mesh_vert_to_voxel_idx = coords_tree.query(mesh_vertices)
+    _, mesh_vert_to_voxel_idx = coords_tree.query(mesh_vertices, workers=-1)
+    del coords_tree
     vert_ideal_targets = voxel_target_pos[mesh_vert_to_voxel_idx]
 
     mask_small_nvv = np.all(np.abs(nvv_scaled) <= root_threshold, axis=1)
     root_candidate_pts = voxel_target_pos[mask_small_nvv]
+    del voxel_target_pos, mask_small_nvv
 
     mesh_tree = cKDTree(mesh_vertices)
-    _, root_mesh_vert_ids = mesh_tree.query(root_candidate_pts)
+    _, root_mesh_vert_ids = mesh_tree.query(root_candidate_pts, workers=-1)
+    del mesh_tree
     root_mesh_vert_ids = np.unique(root_mesh_vert_ids)
 
-    edges = mesh.edges_unique
-    v1 = edges[:, 0]
-    v2 = edges[:, 1]
-    adj_matrix = csr_matrix(
-        (np.ones(len(edges) * 2), (np.concatenate([v1, v2]), np.concatenate([v2, v1]))),
-        shape=(num_verts, num_verts),
+    # the vertices' neighbours over the mesh's edges (``mesh.edges_unique``
+    # without the copies trimesh would cache on the mesh)
+    indptr, indices = _vertex_neighbors(
+        np.ascontiguousarray(mesh.faces, dtype=np.int64), num_verts
     )
-    indptr = adj_matrix.indptr
-    indices = adj_matrix.indices
 
-    refined_root_ids = np.full(num_verts, -1, dtype=int)
-    root_positions = vert_ideal_targets[root_mesh_vert_ids]
     all_root_positions = np.zeros((num_verts, 3))
-    all_root_positions[root_mesh_vert_ids] = root_positions
+    all_root_positions[root_mesh_vert_ids] = vert_ideal_targets[root_mesh_vert_ids]
 
-    pq = []
-    for r_id in root_mesh_vert_ids:
-        refined_root_ids[r_id] = r_id
-        neighbors = indices[indptr[r_id] : indptr[r_id + 1]]
-        for v in neighbors:
-            dist = np.linalg.norm(vert_ideal_targets[v] - all_root_positions[r_id])
-            heapq.heappush(pq, (dist, v, r_id))
+    # Seed the heap with every root's neighbours. Their distance was
+    # np.linalg.norm(diff) = sqrt(diff.dot(diff)), a BLAS dot; np.vecdot runs
+    # the same dot row by row.
+    counts = indptr[root_mesh_vert_ids + 1] - indptr[root_mesh_vert_ids]
+    seed_root = np.repeat(root_mesh_vert_ids, counts)
+    first = np.repeat(indptr[root_mesh_vert_ids] - (np.cumsum(counts) - counts), counts)
+    seed_vert = indices[first + np.arange(len(seed_root))]
+    diff = vert_ideal_targets[seed_vert] - all_root_positions[seed_root]
+    seed_dist = np.sqrt(np.vecdot(diff, diff))
+    del diff, first
 
-    while pq:
-        cost, u, r_id = heapq.heappop(pq)
-        if refined_root_ids[u] != -1:
-            continue
-        refined_root_ids[u] = r_id
-        u_root_pos = all_root_positions[r_id]
-        for v in indices[indptr[u] : indptr[u + 1]]:
-            if refined_root_ids[v] == -1:
-                diff = vert_ideal_targets[v] - u_root_pos
-                new_dist = np.sqrt(diff[0] ** 2 + diff[1] ** 2 + diff[2] ** 2)
-                heapq.heappush(pq, (new_dist, v, r_id))
-
+    refined_root_ids = _priority_watershed(
+        indptr,
+        indices,
+        vert_ideal_targets,
+        all_root_positions,
+        root_mesh_vert_ids,
+        seed_dist,
+        seed_vert,
+        seed_root,
+        2.0,
+    )
     target_pts_per_vert = all_root_positions[refined_root_ids]
     return target_pts_per_vert, refined_root_ids

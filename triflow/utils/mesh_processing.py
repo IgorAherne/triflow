@@ -1,8 +1,13 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
+# Changed by Spellcast3D (2026-11-04): every MeshLib mesh is built through build_mrmesh (MeshLib's own repair, as
+# published; a fixed-order split of the non-manifold spots with TRIFLOW_FIXED_BUILD=1, for comparing runs); occupancy
+# and signed distances are read without a Python object per voxel; less memory held; see CHANGES.md.
 
 import ctypes
+import os
+import tempfile
 import time
 
 import meshiki
@@ -11,6 +16,7 @@ import meshlib.mrmeshpy as mrmesh
 import numpy as np
 import open3d as o3d
 import trimesh
+from numba import njit
 from scipy.spatial import cKDTree
 
 from triflow.utils.sparse_voxel import get_coords_coarse2fine
@@ -26,6 +32,188 @@ def pack_trimesh(mesh):
     mesh.update_faces(mesh.unique_faces())
     mesh.update_faces(mesh.nondegenerate_faces())
     mesh.remove_unreferenced_vertices()
+    return mesh
+
+
+# ----------------------------------------------------------------------------
+# Building MeshLib meshes in a fixed order
+# ----------------------------------------------------------------------------
+
+
+@njit(cache=True)
+def _corner_root(parent, c):
+    """Union-find root of corner ``c``, halving the path on the way."""
+    while parent[c] != c:
+        parent[c] = parent[parent[c]]
+        c = parent[c]
+    return c
+
+
+@njit(cache=True)
+def _edge_mates(corner_vert, num_verts):
+    """Pair the faces on each edge, in face order.
+
+    ``corner_vert[3 f + k]`` is the vertex of face ``f``'s corner ``k``; the
+    corner's half-edge runs to the face's next corner. On every edge the first
+    face (the lowest index) is paired with the first face that runs the edge
+    the other way; any other face on the edge stays unpaired there.
+
+    Returns ``(mate, loose)``: for a pairing corner, the first face's corner on
+    that edge (``-1`` elsewhere), and whether a corner's half-edge was left
+    unpaired on an edge that has a first face already.
+    """
+    n = corner_vert.shape[0]
+    size = n + n // 2 + 1
+    table_key = np.full(size, -1, np.int64)
+    table_first = np.empty(size, np.int64)
+    table_paired = np.zeros(size, np.bool_)
+    mate = np.full(n, -1, np.int64)
+    loose = np.zeros(n, np.bool_)
+    for c in range(n):
+        a = corner_vert[c]
+        b = corner_vert[c - c % 3 + (c % 3 + 1) % 3]
+        key = min(a, b) * num_verts + max(a, b)
+        h = (np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(16)
+        slot = np.int64(h % np.uint64(size))
+        while table_key[slot] != -1 and table_key[slot] != key:
+            slot += 1
+            if slot == size:
+                slot = 0
+        if table_key[slot] == -1:
+            table_key[slot] = key
+            table_first[slot] = c
+            continue
+        f = table_first[slot]
+        if not table_paired[slot] and corner_vert[f] != a:  # the first face runs b -> a
+            table_paired[slot] = True
+            mate[c] = f
+        else:
+            loose[c] = True
+    return mate, loose
+
+
+@njit(cache=True)
+def _split_fans(corner_vert, num_verts, mate):
+    """Give every fan of faces around a vertex its own vertex.
+
+    The corners at one vertex whose faces are paired on an edge there
+    (:func:`_edge_mates`) form its fans. A vertex keeps its index for the fan
+    of its lowest corner (the lowest face); each further fan gets a new
+    vertex, numbered in the order of the fans' lowest corners.
+
+    Returns ``(corner_vert, source)``: the corners' vertices after the split,
+    and for each new vertex ``num_verts + i`` the vertex it copies.
+    """
+    n = corner_vert.shape[0]
+    parent = np.arange(n)
+    for c2 in range(n):
+        c1 = mate[c2]
+        if c1 < 0:
+            continue
+        n1 = c1 - c1 % 3 + (c1 % 3 + 1) % 3
+        n2 = c2 - c2 % 3 + (c2 % 3 + 1) % 3
+        # c1 runs a -> b and c2 runs b -> a: c1 and n2 sit at a, n1 and c2 at b
+        for x, y in ((c1, n2), (n1, c2)):
+            rx = _corner_root(parent, x)
+            ry = _corner_root(parent, y)
+            if rx < ry:
+                parent[ry] = rx
+            elif ry < rx:
+                parent[rx] = ry
+    fan_vert = np.full(n, -1, np.int64)
+    claimed = np.zeros(num_verts, np.bool_)
+    source = np.empty(n, np.int64)
+    out = np.empty(n, np.int64)
+    num_new = 0
+    for c in range(n):  # a fan's root is its lowest corner, so fans come in that order
+        r = _corner_root(parent, c)
+        if fan_vert[r] < 0:
+            v = corner_vert[c]
+            if claimed[v]:
+                fan_vert[r] = num_verts + num_new
+                source[num_new] = v
+                num_new += 1
+            else:
+                claimed[v] = True
+                fan_vert[r] = v
+        out[c] = fan_vert[r]
+    return out, source[:num_new].copy()
+
+
+def split_nonmanifold(faces, vertices):
+    """Make a triangle soup manifold by copying vertices, in a fixed order.
+
+    On every edge the lowest-index face stays joined with the lowest-index face
+    running the edge the other way (any further face is not joined across that
+    edge), and every vertex gets one copy per fan of faces joined around it:
+    the fan with the lowest face keeps the vertex's index. That separates
+    bow-ties and, in all but rare folds, the faces beyond two on an edge; a
+    face that still shares such an edge afterwards gets its own copies of its
+    three vertices. This is MeshLib's ``duplicateNonManifoldVertices`` with its
+    choices fixed by the face order: new vertices are appended (the original
+    ones keep their indices), so the result depends on the arrays alone. Faces
+    that repeat a vertex are dropped (MeshLib skips them too).
+
+    Returns ``(faces, vertices)``.
+    """
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    vertices = np.asarray(vertices)
+    proper = (
+        (faces[:, 0] != faces[:, 1])
+        & (faces[:, 1] != faces[:, 2])
+        & (faces[:, 2] != faces[:, 0])
+    )
+    if not proper.all():
+        faces = faces[proper]
+    corner_vert = np.ascontiguousarray(faces).reshape(-1)
+    origin = np.arange(len(vertices))  # the input vertex each vertex copies
+    mate, _ = _edge_mates(corner_vert, len(origin))
+    corner_vert, source = _split_fans(corner_vert, len(origin), mate)
+    origin = np.concatenate([origin, origin[source]])
+    mate, loose = _edge_mates(corner_vert, len(origin))
+    if loose.any():
+        # the faces still sharing an edge beyond two get vertices of their own;
+        # the pairs they were in are gone, the others stay as they were
+        alone = np.repeat(loose.reshape(-1, 3).any(axis=1), 3)
+        mate[alone] = -1
+        mate[(mate >= 0) & alone[np.maximum(mate, 0)]] = -1
+        corners = np.flatnonzero(alone)
+        origin = np.concatenate([origin, origin[corner_vert[corners]]])
+        corner_vert[corners] = len(origin) - len(corners) + np.arange(len(corners))
+        corner_vert, source = _split_fans(corner_vert, len(origin), mate)
+        origin = np.concatenate([origin, origin[source]])
+    if len(origin) > len(vertices):
+        vertices = np.concatenate([vertices, vertices[origin[len(vertices):]]])
+    return corner_vert.reshape(-1, 3), vertices
+
+
+# TRIFLOW_FIXED_BUILD=1: build_mrmesh resolves non-manifold input itself, in a fixed order, so that two runs give the
+# same mesh (for comparing runs). Not the default: MeshLib's own repair makes about a fifth fewer vertex copies on
+# Pixal3D's meshes and skips the faces it cannot attach, and the retopology's output from it carried about 7 % fewer
+# faces and half the tiny boundary loops.
+FIXED_BUILD = os.environ.get("TRIFLOW_FIXED_BUILD", "0") == "1"
+
+
+def build_mrmesh(faces, vertices):
+    """Build a ``meshlib.mrmeshpy.Mesh`` from arrays: MeshLib's own repair of
+    non-manifold input (``duplicateNonManifoldVertices``, which runs in
+    parallel and resolves it differently from run to run), or with
+    ``TRIFLOW_FIXED_BUILD=1`` :func:`split_nonmanifold` first, in a fixed
+    order, and MeshLib then builds the manifold result as it is, every face
+    kept: the same mesh on every run.
+    """
+    if not FIXED_BUILD:
+        return mrmeshnumpy.meshFromFacesVerts(faces, vertices)
+    faces, vertices = split_nonmanifold(faces, vertices)
+    mesh = mrmeshnumpy.meshFromFacesVerts(
+        faces, vertices, duplicateNonManifoldVertices=False
+    )
+    built = mesh.topology.numValidFaces()
+    if built != len(faces):
+        raise RuntimeError(
+            f"MeshLib skipped {len(faces) - built} of {len(faces)} faces of a mesh "
+            "made manifold for it"
+        )
     return mesh
 
 
@@ -215,13 +403,62 @@ def discretize_mesh(
     rounded_trimesh = trimesh.Trimesh(vertices=points_np, faces=faces_np)
     rounded_trimesh = pack_trimesh(rounded_trimesh)
 
-    mesh = mrmeshnumpy.meshFromFacesVerts(
+    mesh = build_mrmesh(
         rounded_trimesh.faces, rounded_trimesh.vertices
     )
 
     mesh.pack()
 
     return mesh, metadata
+
+
+_VOXEL_PLY_HEADER = (
+    "ply\nformat binary_little_endian 1.0\ncomment Created by Open3D\n"
+    "element origin 1\nproperty double x\nproperty double y\nproperty double z\n"
+    "element voxel_size 1\nproperty double val\n"
+    "element vertex {count}\nproperty double x\nproperty double y\nproperty double z\n"
+    "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+)
+_VOXEL_PLY_RECORD = np.dtype(
+    [("x", "<f8"), ("y", "<f8"), ("z", "<f8"), ("red", "u1"), ("green", "u1"), ("blue", "u1")]
+)
+
+
+def _voxel_grid_indices(voxel_grid):
+    """The grid indices of an Open3D ``VoxelGrid``'s voxels, in the order of
+    ``get_voxels()``, as an ``(N, 3)`` int32 array.
+
+    Open3D has no array accessor, and a Python object per voxel costs seconds
+    on millions of them; its binary PLY writer stores the same indices in the
+    same order (as doubles), which numpy reads at once. Any other file layout
+    (another Open3D) falls back to ``get_voxels()``.
+    """
+    with tempfile.TemporaryDirectory(prefix="triflow-voxels-") as folder:
+        path = os.path.join(folder, "voxels.ply")
+        if o3d.io.write_voxel_grid(path, voxel_grid, write_ascii=False):
+            with open(path, "rb") as f:
+                head = f.read(1024)
+            header_end = head.find(b"end_header\n") + len(b"end_header\n")
+            try:
+                count = int(head.split(b"element vertex ", 1)[1].split(b"\n", 1)[0])
+            except (IndexError, ValueError):
+                count = -1
+            body = header_end + 4 * 8  # the origin (3 doubles) and the voxel size (1 double)
+            if (
+                count >= 0
+                and head[:header_end] == _VOXEL_PLY_HEADER.format(count=count).encode()
+                and os.path.getsize(path) == body + count * _VOXEL_PLY_RECORD.itemsize
+            ):
+                records = np.fromfile(path, dtype=_VOXEL_PLY_RECORD, count=count, offset=body)
+                indices = np.empty((count, 3), dtype=np.int32)
+                exact = True
+                for k, axis in enumerate("xyz"):
+                    indices[:, k] = records[axis]
+                    exact = exact and np.array_equal(indices[:, k], records[axis])
+                if exact:
+                    return indices
+    voxels = voxel_grid.get_voxels()
+    return np.array([voxel.grid_index for voxel in voxels], dtype=np.int32).reshape(-1, 3)
 
 
 def get_precise_occupancy(mesh, resolution, verbose=True):
@@ -265,15 +502,13 @@ def get_precise_occupancy(mesh, resolution, verbose=True):
         o3d_mesh, voxel_size, minb, maxb
     )
 
-    voxels = voxel_grid.get_voxels()
-
-    if not voxels:
+    if not voxel_grid.has_voxels():
         if verbose:
             print("  Open3D Voxelization found no occupied voxels.")
         return np.array([], dtype=np.int32).reshape(0, 3)
 
-    indices = [voxel.grid_index for voxel in voxels]
-    occupied_indices = np.array(indices, dtype=np.int32)
+    occupied_indices = _voxel_grid_indices(voxel_grid)
+    del voxel_grid
 
     mask = (
         (occupied_indices[:, 0] >= 0)
@@ -291,6 +526,25 @@ def get_precise_occupancy(mesh, resolution, verbose=True):
             f"  Precise occupancy (Open3D): {len(occupied_indices)} voxels. Time: {time.time()-t0:.2f}s"
         )
     return occupied_indices
+
+
+_SDF_CHUNK = 1 << 20  # points per MeshLib query: its copies of them stay small
+
+
+def _signed_distances(mesh, points, out):
+    """MeshLib's signed distances (``findSignedDistances``) of the float32
+    ``points`` ``(n, 3)``, written into ``out`` ``(n,)``; read straight from
+    MeshLib's float32 result, which ``np.array`` used to walk one Python float
+    at a time."""
+    distances = mrmesh.findSignedDistances(mesh, mrmeshnumpy.fromNumpyArray(points))
+    values = distances.vec  # owned by `distances`, which stays alive while it is read
+    count = values.size()
+    if count != len(out):
+        raise RuntimeError(f"MeshLib returned {count} distances for {len(out)} points")
+    if count:
+        out[:] = np.ctypeslib.as_array(
+            (ctypes.c_float * count).from_address(values.data_pointer())
+        )
 
 
 def compute_sparse_sdf(mesh, occupied_indices, resolution, verbose=True):
@@ -315,10 +569,12 @@ def compute_sparse_sdf(mesh, occupied_indices, resolution, verbose=True):
         )
     t0 = time.time()
 
-    voxel_centers = occupied_indices.astype(np.float32) + 0.5
-    testPoints_mrmesh = mrmeshnumpy.fromNumpyArray(voxel_centers)
-    signed_distances_mrmesh = mrmesh.findSignedDistances(mesh, testPoints_mrmesh)
-    sdf_values = np.array(signed_distances_mrmesh.vec)
+    sdf_values = np.empty(len(occupied_indices))
+    for start in range(0, len(occupied_indices), _SDF_CHUNK):
+        part = occupied_indices[start : start + _SDF_CHUNK]
+        _signed_distances(
+            mesh, part.astype(np.float32) + 0.5, sdf_values[start : start + len(part)]
+        )
     sdf_values = sdf_values.reshape(-1, 1)
     sdf_values /= resolution
 
@@ -417,11 +673,11 @@ def compute_sparse_direction(
             triangle_id_counts, 0.75
         ).item()
 
-    triangles = verts_np[faces_np]
-    selected_triangles = triangles[face_ids]
-
+    # the nearest corner of each voxel's projection triangle, gathered without
+    # the (N, 3, 3) array of whole triangles
     max_idx = np.argmax(bary_coords, axis=1)
-    selected_vertices = selected_triangles[np.arange(len(max_idx)), max_idx]
+    selected_vertices = verts_np[faces_np[face_ids, max_idx]]
+    del face_ids, bary_coords, max_idx, result
     directions = selected_vertices - voxel_centers
 
     directions /= resolution
@@ -455,7 +711,7 @@ def adaptive_remesh(
     t0 = time.time()
     metadata = {}
 
-    mesh = mrmeshnumpy.meshFromFacesVerts(
+    mesh = build_mrmesh(
         trimesh_mesh.faces,
         trimesh_mesh.vertices,
     )
@@ -476,9 +732,10 @@ def adaptive_remesh(
     faces_np = mrmeshnumpy.getNumpyFaces(mesh.topology)
     remeshed_trimesh = trimesh.Trimesh(vertices=verts_np, faces=faces_np)
     remeshed_trimesh = pack_trimesh(remeshed_trimesh)
+    remeshed_trimesh._cache.clear()  # what packing computed (hashes, edges, areas)
 
     if get_metadata:
-        remeshed_mrmesh = mrmeshnumpy.meshFromFacesVerts(
+        remeshed_mrmesh = build_mrmesh(
             remeshed_trimesh.faces, remeshed_trimesh.vertices
         )
         orig_points = trimesh_mesh.sample(100000)
@@ -541,7 +798,7 @@ def sdf_remesh(trimesh_mesh, voxel_size=1.0, get_metadata=True, verbose=True):
     t0 = time.time()
     metadata = {}
 
-    mesh = mrmeshnumpy.meshFromFacesVerts(trimesh_mesh.faces, trimesh_mesh.vertices)
+    mesh = build_mrmesh(trimesh_mesh.faces, trimesh_mesh.vertices)
     fill_hole_mrmesh(mesh)
 
     params = mrmesh.MeshToVolumeParams()
@@ -562,6 +819,7 @@ def sdf_remesh(trimesh_mesh, voxel_size=1.0, get_metadata=True, verbose=True):
     faces_np = mrmeshnumpy.getNumpyFaces(remeshed_mrmesh.topology)
     remeshed_trimesh = trimesh.Trimesh(vertices=verts_np, faces=faces_np)
     remeshed_trimesh = pack_trimesh(remeshed_trimesh)
+    remeshed_trimesh._cache.clear()  # what packing computed (hashes, edges, areas)
 
     if get_metadata:
         orig_points = trimesh_mesh.sample(100000)
@@ -882,6 +1140,7 @@ def _compute_coarse_sdf(augmented_mrmesh, res_fine, res_coarse, ratio, verbose):
     mesh_coarse.invalidateCaches()
 
     occ_coarse = get_precise_occupancy(mesh_coarse, res_coarse, verbose=verbose)
+    del mesh_coarse
     N = len(occ_coarse)
     ratio_cubed = int(ratio) ** 3
 
@@ -889,16 +1148,24 @@ def _compute_coarse_sdf(augmented_mrmesh, res_fine, res_coarse, ratio, verbose):
         print("Generating Coarse-to-Fine SDF mapping...")
 
     if N > 0:
-        occ_coarse2fine = get_coords_coarse2fine(occ_coarse, ratio)
         if verbose:
-            print(f"  Mapped {N} coarse voxels to {len(occ_coarse2fine)} fine voxels.")
-        sdf_fine = compute_sparse_sdf(
-            augmented_mrmesh,
-            occ_coarse2fine,
-            res_fine,
-            verbose=verbose,
-        )
-        sdf_coarse = sdf_fine.reshape(N, ratio_cubed)
+            print(f"  Mapped {N} coarse voxels to {N * ratio_cubed} fine voxels.")
+            print(f"Computing sparse SDF (direct query) for {N * ratio_cubed} voxels...")
+        t0 = time.time()
+        # compute_sparse_sdf over get_coords_coarse2fine's list, a block of
+        # coarse voxels at a time (their children are a block of that list)
+        sdf_coarse = np.empty((N, ratio_cubed))
+        step = max(1, _SDF_CHUNK // ratio_cubed)
+        for start in range(0, N, step):
+            children = get_coords_coarse2fine(occ_coarse[start : start + step], ratio)
+            _signed_distances(
+                augmented_mrmesh,
+                children.astype(np.float32) + 0.5,
+                sdf_coarse[start : start + step].reshape(-1),
+            )
+        sdf_coarse /= res_fine
+        if verbose:
+            print(f"  Sparse SDF calculation complete. Time: {time.time()-t0:.2f}s")
     else:
         if verbose:
             print("  No coarse voxels occupied. Skipping SDF calculation.")
@@ -1013,7 +1280,7 @@ def process_one_mesh(
     metadata["original_num_faces"] = len(orig_trimesh_mesh.faces)
     metadata["original_num_edges"] = len(orig_trimesh_mesh.edges)
 
-    mesh = mrmeshnumpy.meshFromFacesVerts(
+    mesh = build_mrmesh(
         orig_trimesh_mesh.faces, orig_trimesh_mesh.vertices
     )
 
@@ -1081,7 +1348,7 @@ def process_one_mesh(
             verbose=verbose,
         )
         metadata.update(aug_metadata)
-        augmented_mrmesh = mrmeshnumpy.meshFromFacesVerts(
+        augmented_mrmesh = build_mrmesh(
             augmented_mesh.faces, augmented_mesh.vertices
         )
     else:
