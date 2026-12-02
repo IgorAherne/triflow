@@ -1,6 +1,6 @@
 # Changes to TriFlow in this fork (ADPNCL 1.0, section 3.4)
 
-This fork (github.com/IgorAherne/triflow) of TriFlow (github.com/lihcxr/TriFlow, commit 873a2cd) carries
+This fork (github.com/IgorAherne/triflow) of TriFlow (github.com/DerKleineLi/triflow, commit 873a2cd) carries
 the changes below, made for Spellcast3D. Every modification here is derived from TriFlow, the Covered Software
 provided by its Contributor, Haoxuan Li (Copyright (c) 2026 Haoxuan Li), under the Automotive Development Public
 Non-Commercial License v1.0 (LICENSE). Each changed file says so near its top ("Changed by Spellcast3D (date): ...")
@@ -114,8 +114,7 @@ the output is unchanged. Why: the stage's RAM peak on a large model, on 16 GB PC
   sampling and the QEM). `_compute_coarse_sdf` frees its scaled copy of the mesh once the coarse occupancy is known.
 - Why: the CPU stages' time and RAM in Spellcast3D's retopology; and TriFlow's results, which changed from run to
   run on Pixal3D's meshes. Proof that only the builds changed the results: every function above, given the same
-  input mesh, returns arrays equal (np.array_equal, dtype and order) to the published code's on two models; see
-  code/devtools/triflow/reports/cpu-report.md in the Spellcast3D repository.
+  input mesh, returns arrays equal (np.array_equal, dtype and order) to the published code's on two models.
 
 ## 2026-11-04 - triflow/utils/nvv.py: the priority watershed compiled, the bilateral filter in slabs, numba kernels cached (Spellcast3D)
 
