@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-03): GetCondition builds the fine coordinates of the SDF's narrow band only (not of
+# Changed in this fork (2026-11-03): GetCondition builds the fine coordinates of the SDF's narrow band only (not of
 # every child first); see CHANGES.md.
 
 import torch

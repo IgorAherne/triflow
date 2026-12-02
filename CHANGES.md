@@ -1,23 +1,23 @@
 # Changes to TriFlow in this fork (ADPNCL 1.0, section 3.4)
 
 This fork (github.com/IgorAherne/triflow) of TriFlow (github.com/DerKleineLi/triflow, commit 873a2cd) carries
-the changes below, made for Spellcast3D. Every modification here is derived from TriFlow, the Covered Software
+the changes below. Every modification here is derived from TriFlow, the Covered Software
 provided by its Contributor, Haoxuan Li (Copyright (c) 2026 Haoxuan Li), under the Automotive Development Public
-Non-Commercial License v1.0 (LICENSE). Each changed file says so near its top ("Changed by Spellcast3D (date): ...")
+Non-Commercial License v1.0 (LICENSE). Each changed file says so near its top ("Changed in this fork (date): ...")
 and keeps its original notice; this file documents the differences and the date of each, as section 3.4 (a) asks,
 and is what is provided to the Contributor under section 3.4 (b).
 
-## 2026-11-03 - triflow/utils/mesh_reconstruction.py: small holes closed (Spellcast3D)
+## 2026-11-03 - triflow/utils/mesh_reconstruction.py: small holes closed
 
 `topology_flow2mesh_QEM` gained `fill_holes_up_to` (default 6): after pyfqmr's simplification and before the normals
 are fixed, `fill_small_holes` closes the boundary loops of at most that many edges (a missing triangle or two, the
 "quad holes" the simplification leaves where the input had none), each triangulated with the least total area and
 the shortest chords (`_loop_triangles`) and wound like the faces around it; loops through a non-manifold vertex,
 loops that repeat a vertex, islands (a loop that is the whole rim of a small piece) and loops wider than 5 % of the
-mesh's bounding diagonal are left alone. Why: Spellcast3D's artists saw such holes on otherwise clean meshes; the
+mesh's bounding diagonal are left alone. Why: such holes showed on otherwise clean meshes; the
 rims the input itself has (an open bottom) are not touched.
 
-## 2026-11-03 - inference.py: statistics only when needed, the card's memory released between phases (Spellcast3D)
+## 2026-11-03 - inference.py: statistics only when needed, the card's memory released between phases
 
 `process_one_mesh` is called with `get_metadata` only when `face_count` or `quad_ratio` is None (the statistics serve
 those defaults alone: 100,000 signed distances and more, seconds and memory on a large mesh). `torch.cuda.empty_cache()`
@@ -27,7 +27,7 @@ before the CPU stage: torch's cache otherwise kept each phase's peak beside the 
 decode tenfold. The results are unchanged.
 
 
-## 2026-11-03 - the VAEs' inference in less GPU memory, same results (Spellcast3D)
+## 2026-11-03 - the VAEs' inference in less GPU memory, same results
 
 Why: on a large model (the "tree": 9.9 M narrow-band SDF voxels into the SDF encoder, 2.2 M fine voxels out of the
 NVV decoder) the SDF encode and the NVV decode each held about 9 GB of tensors, beyond an 8 GB card; now about 2.7 and
@@ -61,14 +61,14 @@ code) and the environment variable TRIFLOW_LEAN_VAE=0 switches them off.
 - triflow/callbacks/latent_flow.py: `GetCondition.get_sdf_latent` builds the fine coordinates of the SDF's narrow
   band only (the original built all 13 M children's int64 coordinates, then masked them), as int32, the type the
   encoder converts them to.
-## 2026-11-04 - triflow/utils/mesh_reconstruction.py: the mesh built through build_mrmesh (Spellcast3D)
+## 2026-11-04 - triflow/utils/mesh_reconstruction.py: the mesh built through build_mrmesh
 
 `trimesh2mrmesh` builds through `mesh_processing.build_mrmesh`: MeshLib's own builder as before, or with
 `TRIFLOW_FIXED_BUILD=1` the non-manifold spots of the dense mesh resolved in a fixed order first (see that file's
 entry), so that the projections and the QEM run on the same mesh every time when runs are compared. The default
 run is unchanged.
 
-## 2026-11-04 - triflow/utils/mesh_reconstruction.py: topology_flow2mesh_QEM holds less memory (Spellcast3D)
+## 2026-11-04 - triflow/utils/mesh_reconstruction.py: topology_flow2mesh_QEM holds less memory
 
 pyfqmr's `setMesh` (its own copy of the dense mesh, 740 MB on a 2 M-face mesh) runs right before `simplify_mesh`
 instead of at the top of the function, the MeshLib mesh, its tree and the projections are dropped once the filtered
@@ -77,7 +77,7 @@ place that reads it (0.6 s and 100 MB per model otherwise). The same calls in th
 the output is unchanged. Why: the stage's RAM peak on a large model, on 16 GB PCs.
 
 
-## 2026-11-04 - triflow/utils/mesh_processing.py: MeshLib meshes built in a fixed order; occupancy and signed distances read faster; less memory (Spellcast3D)
+## 2026-11-04 - triflow/utils/mesh_processing.py: MeshLib meshes built in a fixed order; occupancy and signed distances read faster; less memory
 
 - `build_mrmesh(faces, vertices)` and `split_nonmanifold` (new): every MeshLib mesh this file builds goes through
   `build_mrmesh` (`process_one_mesh`'s first build and the augmented one, `discretize_mesh`'s rebuild,
@@ -112,11 +112,11 @@ the output is unchanged. Why: the stage's RAM peak on a large model, on 16 GB PC
 - `adaptive_remesh` and `sdf_remesh`: trimesh's cached arrays are dropped once the remeshed mesh is packed
   (vertices and faces unchanged): ~200 MB less held on a 2 M-face mesh for as long as the mesh lives (through the
   sampling and the QEM). `_compute_coarse_sdf` frees its scaled copy of the mesh once the coarse occupancy is known.
-- Why: the CPU stages' time and RAM in Spellcast3D's retopology; and TriFlow's results, which changed from run to
-  run on Pixal3D's meshes. Proof that only the builds changed the results: every function above, given the same
+- Why: the CPU stages' time and RAM; and TriFlow's results, which changed from run to run on generated
+  meshes. Proof that only the builds changed the results: every function above, given the same
   input mesh, returns arrays equal (np.array_equal, dtype and order) to the published code's on two models.
 
-## 2026-11-04 - triflow/utils/nvv.py: the priority watershed compiled, the bilateral filter in slabs, numba kernels cached (Spellcast3D)
+## 2026-11-04 - triflow/utils/nvv.py: the priority watershed compiled, the bilateral filter in slabs, numba kernels cached
 
 - `get_target_point_priority_watershed`: the Dijkstra-style watershed runs in numba (`_priority_watershed`: a
   binary heap of `(dist, vert, root)` taken in Python's tuple order, as `heapq` took them; the regions depend on
@@ -134,5 +134,5 @@ the output is unchanged. Why: the stage's RAM peak on a large model, on 16 GB PC
   published one on two models; the tree's transient +578 MB -> +259 MB.
 - `cache=True` on the numba kernels: the filter kernel's 3-6.6 s compile happened in every process, and is now
   done once per install (the cached code is the same code; the output is bit-identical). numba writes its cache
-  next to the source unless NUMBA_CACHE_DIR is set; Spellcast3D's launcher sets it to the venv.
-- Why: the QEM stage's time and RAM in Spellcast3D's retopology; results unchanged.
+  next to the source unless NUMBA_CACHE_DIR is set (set it to keep the cache out of this tree).
+- Why: the QEM stage's time and RAM; results unchanged.

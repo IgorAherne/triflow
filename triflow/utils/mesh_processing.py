@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-04): every MeshLib mesh is built through build_mrmesh (MeshLib's own repair, as
+# Changed in this fork (2026-11-04): every MeshLib mesh is built through build_mrmesh (MeshLib's own repair, as
 # published; a fixed-order split of the non-manifold spots with TRIFLOW_FIXED_BUILD=1, for comparing runs); occupancy
 # and signed distances are read without a Python object per voxel; less memory held; see CHANGES.md.
 
@@ -189,7 +189,7 @@ def split_nonmanifold(faces, vertices):
 
 # TRIFLOW_FIXED_BUILD=1: build_mrmesh resolves non-manifold input itself, in a fixed order, so that two runs give the
 # same mesh (for comparing runs). Not the default: MeshLib's own repair makes about a fifth fewer vertex copies on
-# Pixal3D's meshes and skips the faces it cannot attach, and the retopology's output from it carried about 7 % fewer
+# generated meshes and skips the faces it cannot attach, and the retopology's output from it carried about 7 % fewer
 # faces and half the tiny boundary loops.
 FIXED_BUILD = os.environ.get("TRIFLOW_FIXED_BUILD", "0") == "1"
 

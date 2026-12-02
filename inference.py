@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-03): the input's statistics are computed only when a run needs them, and the
+# Changed in this fork (2026-11-03): the input's statistics are computed only when a run needs them, and the
 # card's memory is handed back between the GPU phases and before the CPU ones; see CHANGES.md.
 
 import time

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-03): get_coords_coarse2fine can build only some of the children (rows=); see
+# Changed in this fork (2026-11-03): get_coords_coarse2fine can build only some of the children (rows=); see
 # CHANGES.md.
 
 from typing import Tuple

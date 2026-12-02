@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-03): the small holes the simplification leaves are closed (fill_small_holes, at the
+# Changed in this fork (2026-11-03): the small holes the simplification leaves are closed (fill_small_holes, at the
 # end of topology_flow2mesh_QEM); 2026-11-04: trimesh2mrmesh builds through build_mrmesh (MeshLib's own repair, or a
 # fixed-order split with TRIFLOW_FIXED_BUILD=1), and topology_flow2mesh_QEM holds less memory (pyfqmr's copy and the
 # debug KD-tree made only when used); see CHANGES.md.

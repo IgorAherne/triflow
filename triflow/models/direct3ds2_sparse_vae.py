@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-03): inference in less GPU memory, same results (the finest decoder level in slabs,
+# Changed in this fork (2026-11-03): inference in less GPU memory, same results (the finest decoder level in slabs,
 # subdivision by parent lookup, lean encoder layers from lean_sparse.py); see CHANGES.md.
 #
 # Adapted from third_party/Direct3D-S2 (DreamTechAI/Direct3D-S2, MIT):

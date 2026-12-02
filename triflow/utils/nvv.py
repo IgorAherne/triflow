@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Haoxuan Li.
 # Licensed under the Automotive Development Public Non-Commercial License v1.0.
 # See LICENSE for details.
-# Changed by Spellcast3D (2026-11-04): the priority watershed runs compiled (same order, same results), the bilateral
+# Changed in this fork (2026-11-04): the priority watershed runs compiled (same order, same results), the bilateral
 # filter's lookup grid is built in slabs, the numba kernels are cached; see CHANGES.md.
 
 """NVV (voxelized nearest-vertex vectors) utilities.
